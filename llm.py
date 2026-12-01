@@ -1,4 +1,4 @@
-"""Thin wrapper around the OpenAI chat API.
+"""Thin wrappers around the model APIs (Claude Haiku 5.5 by default).
 
 Every agent in the system talks to the model through `LLM.text()` or
 `LLM.json()`. Keeping that surface small means the whole pipeline can be
@@ -16,12 +16,17 @@ import time
 import urllib.request
 from typing import Any, Protocol
 
-# Fixed by the assignment: gpt-3.5-turbo is always tried first. OpenAI has since retired it for many keys, so if
-# the key gets "model not found / no access" we fall back to its closest successor automatically. A key that can
-# only use gpt-4o-mini therefore works with no extra setup. STORY_MODEL pins one model instead (no model fallback).
+# The model required for this assessment: Anthropic's Claude Haiku 5.5 (replaces the assignment's gpt-3.5-turbo).
+# STORY_CLAUDE_MODEL / STORY_EFFORT override them for local experiments only (not CLAUDE_*: Claude Code itself
+# sets CLAUDE_EFFORT, which would silently change this app's behavior).
+CLAUDE_MODEL = os.getenv("STORY_CLAUDE_MODEL", "claude-haiku-5-5")
+CLAUDE_EFFORT = os.getenv("STORY_EFFORT", "medium")  # Haiku 5.5's default, set explicitly
+
+# Optional OpenAI fallback, used only when Claude is unavailable: gpt-3.5-turbo, then gpt-4o-mini (3.5 is retired
+# for many keys). STORY_MODEL pins one OpenAI model instead.
 DEFAULT_MODEL = "gpt-3.5-turbo"
 FALLBACK_MODELS = ["gpt-4o-mini"]
-MODEL = os.getenv("STORY_MODEL", DEFAULT_MODEL)  # kept for display; OpenAIChat.model is the one actually in use
+MODEL = os.getenv("STORY_MODEL", DEFAULT_MODEL)
 
 
 def openai_model_chain() -> list[str]:
@@ -164,6 +169,82 @@ class OpenAIChat:
         raise RuntimeError(f"model did not return valid JSON: {last_err}")
 
 
+class AnthropicChat:
+    """LLM backed by Anthropic's Messages API, using Claude Haiku 5.5.
+
+    Haiku 5.5 fixes its own sampling (the API rejects `temperature`), so the agents' temperature hints are not sent;
+    creative variety comes from the prompts, and depth is set with `effort`. Haiku 5.5 thinks adaptively before
+    answering, and thinking tokens count toward `max_tokens`, so each call gets generous headroom on top of the
+    agent's answer budget. Only the text blocks of the reply are returned.
+    """
+
+    THINKING_HEADROOM = 8000
+
+    def __init__(self, model: str | None = None, effort: str | None = None, client: Any = None, max_retries: int = 3):
+        _load_dotenv()
+        self.model = model or CLAUDE_MODEL
+        self.effort = effort or CLAUDE_EFFORT
+        self.calls = 0
+        if client is not None:  # injected by tests
+            self.client = client
+            return
+        import anthropic
+
+        key = os.getenv("ANTHROPIC_API_KEY", "")
+        if not key or key == "sk-ant-your-key-here":
+            raise BackendUnavailable("ANTHROPIC_API_KEY is not set. Put it in .env (git-ignored) or export it.")
+        self.client = anthropic.Anthropic(api_key=key, max_retries=max_retries)  # SDK retries 429/5xx itself
+
+    def describe(self) -> str:
+        return f"Anthropic {self.model}"
+
+    def _complete(self, system: str, prompt: str, max_tokens: int, json_mode: bool) -> str:
+        import anthropic
+
+        if json_mode:
+            prompt += "\n\nRespond with only the JSON object: no code fences, no text before or after it."
+        self.calls += 1
+        try:
+            resp = self.client.messages.create(
+                model=self.model,
+                max_tokens=max_tokens + self.THINKING_HEADROOM,
+                system=system,
+                messages=[{"role": "user", "content": prompt}],
+                output_config={"effort": self.effort},
+            )
+        except anthropic.AuthenticationError as err:
+            raise BackendUnavailable(f"Anthropic rejected the API key ({err.message}).") from err
+        except (anthropic.NotFoundError, anthropic.PermissionDeniedError) as err:
+            raise BackendUnavailable(f"Model '{self.model}' is not available to this API key ({err.message}).") from err
+        except (anthropic.PaymentRequiredError, anthropic.EnforcedSpendLimitReachedError) as err:
+            raise BackendUnavailable(f"Anthropic account can't be billed ({err.message}).") from err
+        except anthropic.BadRequestError as err:
+            if "credit balance" in err.message.lower():
+                raise BackendUnavailable("Anthropic says this account has no API credits left; add credits at "
+                                         "https://platform.claude.com/settings/billing") from err
+            raise
+        except anthropic.APIConnectionError as err:
+            raise BackendUnavailable("Could not reach the Anthropic API. Check your internet connection.") from err
+        except anthropic.CredentialsError as err:
+            raise BackendUnavailable(f"No usable Anthropic credentials ({err}).") from err
+
+        if resp.stop_reason == "refusal":
+            raise RuntimeError("The model declined this request. Let's try a different story idea.")
+        return "".join(block.text for block in resp.content if block.type == "text")
+
+    def text(self, system: str, prompt: str, *, temperature: float = 0.7, max_tokens: int = 2000) -> str:
+        return self._complete(system, prompt, max_tokens, json_mode=False).strip()
+
+    def json(self, system: str, prompt: str, *, temperature: float = 0.0, max_tokens: int = 1200) -> dict[str, Any]:
+        last_err: Exception | None = None
+        for _ in range(2):  # one repair attempt if the model returns broken JSON
+            try:
+                return parse_json_loose(self._complete(system, prompt, max_tokens, json_mode=True))
+            except (ValueError, json.JSONDecodeError) as err:
+                last_err = err
+        raise RuntimeError(f"model did not return valid JSON: {last_err}")
+
+
 # ----------------------------------------------------------------- backend fallback --
 
 def find_ollama(host: str | None = None, timeout: float = 1.0) -> tuple[str, str] | None:
@@ -184,7 +265,7 @@ def find_ollama(host: str | None = None, timeout: float = 1.0) -> tuple[str, str
 
 
 def default_backends() -> list[tuple[str, Any]]:
-    """The order backends are tried in: OpenAI (3.5 -> 4o-mini) -> local Ollama -> offline mock.
+    """The order backends are tried in: Claude Haiku 5.5 -> OpenAI (3.5 -> 4o-mini) -> local Ollama -> offline mock.
 
     Each entry is (name, factory); factories are called lazily so a missing key or server costs nothing until
     it's actually needed.
@@ -200,7 +281,7 @@ def default_backends() -> list[tuple[str, Any]]:
         from mock_llm import MockLLM
         return MockLLM()
 
-    return [("OpenAI", OpenAIChat), ("local Ollama", ollama), ("offline mock", mock)]
+    return [("Anthropic", AnthropicChat), ("OpenAI", OpenAIChat), ("local Ollama", ollama), ("offline mock", mock)]
 
 
 class FallbackLLM:
@@ -236,6 +317,8 @@ class FallbackLLM:
             name, factory = self._pending.pop(0)
             try:
                 self._current, self._current_name = factory(), name
+                if self.announce:
+                    print(f"(Model: {self.describe()})", file=sys.stderr)
             except BackendUnavailable as err:
                 self._skip(name, str(err))
         return self._current
@@ -246,7 +329,7 @@ class FallbackLLM:
         if self.announce:
             tail = f" Falling back to {nxt}." if nxt else ""
             if nxt == "offline mock":
-                tail += " (Its stories are canned: add an OpenAI key or start Ollama for real ones.)"
+                tail += " (Its stories are canned: add an ANTHROPIC_API_KEY for real ones.)"
             why = why if why.rstrip().endswith((".", "/", ")")) else why + "."
             print(f"({name} unavailable: {why}{tail})", file=sys.stderr)
 

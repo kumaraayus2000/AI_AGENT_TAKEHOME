@@ -10,7 +10,7 @@ With two more hours I would build a small evaluation harness. It would hold a fi
 judge scores and readability over time, so prompt changes are measured rather than eyeballed. Then I would
 calibrate the judge: hand-label about 15 stories and tune the rubric until its scores track those labels, and
 check pairwise "A vs B, which is better?" judging against the absolute scores I use now. Pairwise is usually more
-reliable with weaker models like gpt-3.5. Finally, I'd add a "story bible" so a child can ask for "another Pip and
+reliable with small, fast models like Haiku. Finally, I'd add a "story bible" so a child can ask for "another Pip and
 Moss story" tomorrow and get the same characters, plus text-to-speech with a slow, soothing voice.
 """
 
@@ -22,7 +22,7 @@ import textwrap
 
 import agents
 import llm as llm_module
-from llm import FallbackLLM, OpenAIChat
+from llm import AnthropicChat, FallbackLLM
 from mock_llm import MockLLM
 from pipeline import Declined, StoryPipeline, StoryResult
 
@@ -77,7 +77,7 @@ def main() -> None:
     parser.add_argument("--no-feedback", action="store_true", help="skip the 'any changes?' loop")
     parser.add_argument("--mock", action="store_true", help="run fully offline with a scripted fake model")
     parser.add_argument("--strict", action="store_true",
-                        help="OpenAI only: fail instead of falling back to local Ollama or the offline mock")
+                        help="Claude only: fail instead of falling back to OpenAI, local Ollama or the offline mock")
     parser.add_argument("-v", "--verbose", action="store_true", help="show judge scores and notes")
     args = parser.parse_args()
 
@@ -86,14 +86,14 @@ def main() -> None:
         print("(Mock mode: offline scripted model, for testing the app's flow)", file=sys.stderr)
     elif args.strict:
         try:
-            llm = OpenAIChat()
+            llm = AnthropicChat()
         except RuntimeError as err:
             sys.exit(str(err))
     else:
-        # OpenAI (gpt-3.5-turbo, then gpt-4o-mini) -> local Ollama -> offline mock: runs with whatever is available
+        # Claude Haiku 5.5 -> OpenAI -> local Ollama -> offline mock: runs with whatever is available
         llm = FallbackLLM()
-    if llm_module.MODEL != llm_module.DEFAULT_MODEL:
-        print(f"(Testing override: using {llm_module.MODEL} instead of {llm_module.DEFAULT_MODEL})", file=sys.stderr)
+    if llm_module.CLAUDE_MODEL != "claude-haiku-5-5":
+        print(f"(Testing override: STORY_CLAUDE_MODEL={llm_module.CLAUDE_MODEL} instead of claude-haiku-5-5)", file=sys.stderr)
     pipeline = StoryPipeline(llm, max_rounds=args.max_rounds, threshold=args.threshold, verbose=args.verbose)
 
     request = args.request

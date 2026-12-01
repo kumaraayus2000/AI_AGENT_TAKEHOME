@@ -1,4 +1,4 @@
-"""Offline stand-in for the OpenAI model: `python main.py --mock`.
+"""Offline stand-in for the real model: `python main.py --mock`.
 
 It answers every agent role with realistic, well-formed output (built from the
 request's names), so the full app -- intake, planning, writing, the judge loop,

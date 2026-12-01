@@ -1,6 +1,6 @@
 """One function per agent role. Each makes a single model call and normalizes the result.
 
-gpt-3.5-turbo sometimes omits keys or returns odd types, so every JSON result is
+Models sometimes omit keys or return odd types, so every JSON result is
 coerced into a known shape here. The pipeline never has to second-guess the data.
 """
 

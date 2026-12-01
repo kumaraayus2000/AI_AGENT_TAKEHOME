@@ -19,12 +19,13 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import anthropic
 import openai
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import llm as llm_module  # noqa: E402
-from llm import BackendUnavailable, FallbackLLM, OpenAIChat  # noqa: E402
+from llm import AnthropicChat, BackendUnavailable, FallbackLLM, OpenAIChat  # noqa: E402
 from mock_llm import MockLLM  # noqa: E402
 from pipeline import StoryPipeline  # noqa: E402
 
@@ -178,7 +179,7 @@ class BackendFallbackTests(unittest.TestCase):
             factory = dict(llm_module.default_backends())["local Ollama"]
             with self.assertRaises(BackendUnavailable):
                 factory()
-        self.assertEqual(names, ["OpenAI", "local Ollama", "offline mock"])
+        self.assertEqual(names, ["Anthropic", "OpenAI", "local Ollama", "offline mock"])
 
     def test_everything_down_gives_clear_error(self):
         def gone():
@@ -186,6 +187,102 @@ class BackendFallbackTests(unittest.TestCase):
         llm = FallbackLLM([("A", gone), ("B", gone)], announce=False)
         with self.assertRaisesRegex(RuntimeError, "No model backend is available"):
             llm.text("s", "p")
+
+
+class FakeAnthropicClient:
+    """Mimics `anthropic.Anthropic().messages.create` and records every request it receives.
+
+    Replies come from MockLLM, wrapped the way Haiku 5.5 answers: a (hidden) thinking block, then the text.
+    """
+
+    def __init__(self, failure=None, stop_reason="end_turn", fence_json=False):
+        self.failure = failure
+        self.stop_reason = stop_reason
+        self.fence_json = fence_json
+        self.requests = []
+        self.brain = MockLLM()
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **kwargs):
+        self.requests.append(kwargs)
+        if self.failure is not None:
+            raise self.failure
+        if self.stop_reason == "refusal":
+            return SimpleNamespace(stop_reason="refusal", content=[])
+        system, prompt = kwargs["system"], kwargs["messages"][0]["content"]
+        if "Respond with only the JSON object" in prompt:
+            import json
+            text = json.dumps(self.brain.json(system, prompt))
+            if self.fence_json:
+                text = f"```json\n{text}\n```"
+        else:
+            text = self.brain.text(system, prompt)
+        blocks = [SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=text)]
+        return SimpleNamespace(stop_reason=self.stop_reason, content=blocks)
+
+
+class ClaudeHaikuTests(unittest.TestCase):
+    """The assessment requires Claude Haiku 5.5; these pin down exactly what we send to it."""
+
+    def test_full_story_runs_on_haiku_55_with_valid_requests(self):
+        client = FakeAnthropicClient()
+        chat = AnthropicChat(client=client)
+        _, result = run_story(chat)
+        self.assertTrue(result.best.story.strip())
+        self.assertGreater(len(client.requests), 3)
+        for req in client.requests:
+            self.assertEqual(req["model"], "claude-haiku-5-5")
+            self.assertEqual(req["output_config"], {"effort": "medium"})
+            # Haiku 5.5 rejects sampling params and assistant prefill; thinking must fit inside max_tokens
+            for banned in ("temperature", "top_p", "top_k", "thinking"):
+                self.assertNotIn(banned, req)
+            self.assertEqual([m["role"] for m in req["messages"]], ["user"])
+            self.assertGreaterEqual(req["max_tokens"], AnthropicChat.THINKING_HEADROOM)
+
+    def test_default_model_and_chain(self):
+        self.assertEqual(llm_module.CLAUDE_MODEL, "claude-haiku-5-5")
+        self.assertEqual(llm_module.default_backends()[0][0], "Anthropic")
+
+    def test_thinking_blocks_are_ignored_and_fenced_json_is_parsed(self):
+        chat = AnthropicChat(client=FakeAnthropicClient(fence_json=True))
+        _, result = run_story(chat)
+        self.assertTrue(result.title)
+
+    def test_refusal_is_reported_not_returned_as_a_story(self):
+        chat = AnthropicChat(client=FakeAnthropicClient(stop_reason="refusal"))
+        with self.assertRaisesRegex(RuntimeError, "declined"):
+            chat.text("s", "p")
+
+    def test_no_credits_falls_back(self):
+        broke = FakeAnthropicClient(failure=api_error(
+            anthropic.BadRequestError, 400, "Your credit balance is too low to access the Anthropic API.",
+            "invalid_request_error"))
+        llm = FallbackLLM([("Anthropic", lambda: AnthropicChat(client=broke)), ("offline mock", MockLLM)])
+        with quiet() as err:
+            _, result = run_story(llm)
+        self.assertEqual(llm.backend_name, "offline mock")
+        self.assertIn("no API credits", err.getvalue())
+
+    def test_bad_key_and_missing_model_fall_back(self):
+        for exc in (api_error(anthropic.AuthenticationError, 401, "invalid x-api-key", "authentication_error"),
+                    api_error(anthropic.NotFoundError, 404, "model: claude-haiku-5-5", "not_found_error")):
+            llm = FallbackLLM([("Anthropic", lambda e=exc: AnthropicChat(client=FakeAnthropicClient(failure=e))),
+                               ("offline mock", MockLLM)])
+            with quiet():
+                run_story(llm)
+            self.assertEqual(llm.backend_name, "offline mock")
+
+    def test_other_bad_requests_are_raised_not_hidden(self):
+        chat = AnthropicChat(client=FakeAnthropicClient(failure=api_error(
+            anthropic.BadRequestError, 400, "messages: field required", "invalid_request_error")))
+        with self.assertRaises(anthropic.BadRequestError):
+            chat.text("s", "p")
+
+    def test_missing_or_placeholder_key_is_backend_unavailable(self):
+        for key in ("", "sk-ant-your-key-here"):
+            with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": key}), \
+                    mock.patch.object(llm_module, "_load_dotenv"), self.assertRaises(BackendUnavailable):
+                AnthropicChat()
 
 
 if __name__ == "__main__":
